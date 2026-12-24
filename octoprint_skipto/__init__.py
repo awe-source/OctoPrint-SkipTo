@@ -1,6 +1,7 @@
 # coding=utf-8
 from __future__ import absolute_import
 
+import octoprint.filemanager
 import octoprint.plugin
 import flask
 import json
@@ -39,6 +40,9 @@ G29""",
         }
 
     ##~~ TemplatePlugin mixin
+    def is_template_autoescaped(self):
+        return True
+
     def get_template_configs(self):
         return [
             {"type": "generic", "template": "skipTo_generic.jinja2", "custom_bindings": True},
@@ -132,7 +136,7 @@ G29""",
     @octoprint.plugin.BlueprintPlugin.route("/skip_to", methods=["POST"])
     def skip_to(self):
         try:
-            filepath = self._get_valid_filepath(flask.request.form.get("filepath"))
+            destination, filepath = self._get_valid_filepath(flask.request.form.get("filepath"))
             layer = flask.request.form.get("layer")
             z = flask.request.form.get("z")
             start_print = flask.request.form.get("start_print", "false").lower() == "true"
@@ -142,9 +146,9 @@ G29""",
             z_value = float(z) if z and self._is_float(z) else 0.0
 
             if layer_value > 0:
-                self._process_skip_to_gcode("L", layer_value, filepath, start_print, disable_z_homing)
+                self._process_skip_to_gcode("L", layer_value, filepath, start_print, disable_z_homing, destination)
             elif z_value > 0.0:
-                self._process_skip_to_gcode("Z", z_value, filepath, start_print, disable_z_homing)
+                self._process_skip_to_gcode("Z", z_value, filepath, start_print, disable_z_homing, destination)
             else:
                 return flask.jsonify(success=False, error="Invalid layer or Z value"), 400
 
@@ -170,7 +174,7 @@ G29""",
             file_path = self._file_manager.path_on_disk(destination, relative_path)
             if not os.path.exists(file_path):
                 raise FileNotFoundError(f"File does not exist: {file_path}")
-            return file_path
+            return destination, file_path
         except Exception as e:
             raise ValueError(f"Invalid file path: {str(e)}")
 
@@ -192,7 +196,7 @@ G29""",
         else:
             return "Unknown"
 
-    def _process_skip_to_gcode(self, skip_mode, target, src_file_path, start_print, disable_z_homing):
+    def _process_skip_to_gcode(self, skip_mode, target, src_file_path, start_print, disable_z_homing, destination):
         # Read and modify GCODE to skip layers/zheight
         output_lines = []
         skip_block = []
@@ -309,8 +313,10 @@ G29""",
         if skip_reference_point == 0:
             self._handle_skipping_failure(target, current_layer, current_z)
         else:
-            new_file_path = self._output_lines_to_new_file(src_file_path, output_lines, skip_mode, target, comments)
-            self._queue_file_for_printing(new_file_path, start_print)
+            new_file_path, new_destination = self._output_lines_to_new_file(
+                src_file_path, output_lines, skip_mode, target, comments, destination
+            )
+            self._queue_file_for_printing(new_file_path, start_print, new_destination)
 
     ########################################################################
     # Supporting functions
@@ -794,26 +800,37 @@ G29""",
         })
         
         
-    def _queue_file_for_printing(self, new_file_path, start_print):
-        self._printer.select_file(new_file_path, self._isSdCardFile(new_file_path), start_print)
+    def _queue_file_for_printing(self, new_file_path, start_print, destination):
+        supports_print_jobs = hasattr(self._file_manager, "create_job") and hasattr(
+            self._printer, "set_job"
+        )
+
+        if supports_print_jobs:
+            # OctoPrint 2.0+ expects a storage-relative path when creating a job.
+            # The file has already been written to disk above, so derive its
+            # path inside the storage from the absolute path we wrote to.
+            path_in_storage = self._file_manager.path_in_storage(
+                destination, new_file_path
+            )
+            job = self._file_manager.create_job(destination, path_in_storage)
+            if job is None:
+                raise ValueError(
+                    f"{destination}:{path_in_storage} is not a file, can't create job"
+                )
+            self._printer.set_job(job, print_after_select=start_print)
+            printing_path = f"{destination}:{path_in_storage}"
+        else:
+            # OctoPrint 1.x still accepts an absolute local file path here.
+            is_sd_card = destination == octoprint.filemanager.FileDestinations.SDCARD
+            self._printer.select_file(new_file_path, is_sd_card, start_print)
+            printing_path = new_file_path
+
         self._plugin_manager.send_plugin_message(self._identifier, {
             "type": "info",
-            "message": f"{new_file_path} sent to printer... ({'and started' if start_print else 'but not started'})"
+            "message": f"{printing_path} sent to printer... ({'and started' if start_print else 'but not started'})"
         })
     
             
-    def _isSdCardFile(self, file_path):
-        """
-        Check if the given file path is on the SD card.
-        
-        The check is case-insensitive and normalized for cross-platform consistency.
-        
-        Returns:
-            bool: True if the file path contains '/sdcard/', False otherwise.
-        """
-        # Normalize path for cross-platform consistency
-        file_path = os.path.normpath(file_path)
-        return 'sdcard' in file_path.lower()
 
 
     def _generate_new_file_path(self, src_file_path, mode_description, target_value, use_tempfile, temp_filename, appending_string):
@@ -845,7 +862,7 @@ G29""",
         return new_file_path
 
 
-    def _output_lines_to_new_file(self, src_file_path, lines, mode_description, target_value, comments):
+    def _output_lines_to_new_file(self, src_file_path, lines, mode_description, target_value, comments, source_destination):
         """
         Writes modified GCODE lines to a new or temporary file based on settings.
         """
@@ -854,9 +871,16 @@ G29""",
         temp_filename = self._settings.get(["temp_filename"])
         appending_string = self._settings.get(["appending_string"])
 
-
         # Generate the new file path using the helper function
         new_file_path = self._generate_new_file_path(src_file_path, mode_description, target_value, use_tempfile, temp_filename, appending_string)
+
+        # Temp files always live in the local storage; otherwise the generated
+        # file stays in the same storage as its source file.
+        new_destination = (
+            octoprint.filemanager.FileDestinations.LOCAL
+            if use_tempfile
+            else source_destination
+        )
 
         # Write the modified GCODE to a new or temporary file
         try:
@@ -867,7 +891,7 @@ G29""",
             with open(new_file_path, "w") as file:
                 file.writelines(lines)
 
-            return new_file_path
+            return new_file_path, new_destination
         except Exception as e:
             self._logger.error(f"Error writing GCODE to file: {str(e)}")
             raise
